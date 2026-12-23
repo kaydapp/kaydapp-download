@@ -10,9 +10,13 @@ android {
         applicationId = "com.kaydapp.app"
         minSdk = 24
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 10 + (System.getenv("GITHUB_RUN_NUMBER")?.toInt() ?: 1)
+        versionName = "1.4.0"
     }
+    signingConfigs { getByName("debug") {
+        storeFile = file("kayd.p12"); storeType = "pkcs12"
+        storePassword = "kaydapp-sign"; keyAlias = "kayd"; keyPassword = "kaydapp-sign"
+    } }
     buildFeatures { compose = true }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }

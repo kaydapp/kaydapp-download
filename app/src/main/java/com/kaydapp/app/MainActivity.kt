@@ -36,6 +36,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
+import androidx.compose.foundation.horizontalScroll
+import org.json.JSONObject
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
@@ -79,6 +81,18 @@ class MainActivity : ComponentActivity() {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    // Tirtir APK-yada horeba loo rakibay
+    override fun onResume() {
+        super.onResume()
+        cacheDir.listFiles { f -> f.name.endsWith(".apk") }?.forEach { f ->
+            runCatching {
+                val apk = packageManager.getPackageArchiveInfo(f.path, 0)!!
+                val installed = packageManager.getPackageInfo(apk.packageName, 0)
+                if (installed.versionName == apk.versionName && installed.lastUpdateTime >= f.lastModified()) f.delete()
             }
         }
     }
@@ -155,13 +169,19 @@ val Cats = listOf(
 private val images = java.util.concurrent.ConcurrentHashMap<String, Bitmap>()
 
 @Composable
-fun AppIcon(app: AppItem, size: Int) {
-    val bmp by produceState<Bitmap?>(images[app.icon], app.icon) {
-        if (value == null && app.icon.isNotEmpty()) value = withContext(Dispatchers.IO) {
-            runCatching { java.net.URL(app.iconUrl).openStream().use { BitmapFactory.decodeStream(it) } }
-                .getOrNull()?.also { images[app.icon] = it }
+fun remoteImage(path: String): Bitmap? {
+    val bmp by produceState<Bitmap?>(images[path], path) {
+        if (value == null && path.isNotEmpty()) value = withContext(Dispatchers.IO) {
+            runCatching { java.net.URL(publicUrl(path)).openStream().use { BitmapFactory.decodeStream(it) } }
+                .getOrNull()?.also { images[path] = it }
         }
     }
+    return bmp
+}
+
+@Composable
+fun AppIcon(app: AppItem, size: Int) {
+    val bmp = remoteImage(app.icon)
     val m = Modifier.size(size.dp).clip(RoundedCornerShape((size / 5).dp))
     val b = bmp
     if (b != null) Image(b.asImageBitmap(), app.name, m) else Icon(Icons.Filled.Android, app.name, m, tint = Green)
@@ -184,6 +204,7 @@ fun Home(api: Api, install: (File) -> Unit, logout: () -> Unit) {
     var paused by remember { mutableStateOf(false) }
     var job by remember { mutableStateOf<Job?>(null) }
     var ready by remember { mutableStateOf<File?>(null) }
+    var readyPkg by remember { mutableStateOf<String?>(null) }
     val scope = rememberCoroutineScope()
     val drawer = rememberDrawerState(DrawerValue.Closed)
     val admin = api.email.equals(ADMIN, true)
@@ -205,6 +226,9 @@ fun Home(api: Api, install: (File) -> Unit, logout: () -> Unit) {
             try {
                 ready = withContext(Dispatchers.IO) { api.download(app) { ensureActive(); progress = it } }
                 screen = "done"
+                readyPkg = ctx.packageManager.getPackageArchiveInfo(ready!!.path, 0)?.packageName
+                withContext(Dispatchers.IO) { runCatching { api.count(app.id) } }
+                install(ready!!)
                 if (notify) Toast.makeText(ctx, "${app.name} waa diyaar", Toast.LENGTH_LONG).show()
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
@@ -315,6 +339,14 @@ fun Home(api: Api, install: (File) -> Unit, logout: () -> Unit) {
                             Column(Modifier.padding(start = 16.dp)) {
                                 Text(app.name, fontSize = 24.sp, fontWeight = FontWeight.Bold)
                                 Text(app.category, color = Blue)
+                                Text("Soo geliyay: ${app.uploader}", fontSize = 13.sp)
+                                Text("⬇ ${app.downloads} jeer", fontSize = 13.sp)
+                            }
+                        }
+                        if (app.shots.isNotEmpty()) Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            app.shots.forEach { p ->
+                                remoteImage(p)?.let { Image(it.asImageBitmap(), "Screenshot", Modifier.height(280.dp).clip(RoundedCornerShape(12.dp))) }
                             }
                         }
                         Text("Sharaxaad", Modifier.fillMaxWidth(), fontWeight = FontWeight.Bold)
@@ -339,7 +371,11 @@ fun Home(api: Api, install: (File) -> Unit, logout: () -> Unit) {
                         Icon(Icons.Filled.CheckCircle, null, Modifier.size(120.dp), tint = Lime)
                         Text("Si guul leh loo\nsoo dejiyay!", fontSize = 26.sp, lineHeight = 32.sp, fontWeight = FontWeight.Bold)
                         Text("${app?.name} APK waa diyaar", color = Lime)
-                        Big("Fur App", Lime, Navy) { ready?.let { open(it) } }
+                        Big("Fur App", Lime, Navy) {
+                            val start = readyPkg?.let { ctx.packageManager.getLaunchIntentForPackage(it) }
+                            if (start != null) ctx.startActivity(start)
+                            else ready?.takeIf { it.exists() }?.let(install)
+                        }
                     }
                     "downloads" -> {
                         val saved = apps.filter { File(ctx.cacheDir, it.path).exists() }
@@ -369,12 +405,17 @@ fun Home(api: Api, install: (File) -> Unit, logout: () -> Unit) {
                     "about" -> {
                         Image(painterResource(R.drawable.logo), null, Modifier.size(130.dp))
                         Text("KaydApp", fontSize = 32.sp, fontWeight = FontWeight.Bold)
-                        Text("Soo Degso APK-yada\nVersion 1.3.0\n© 2026 KaydApp")
+                        Text("Soo Degso APK-yada\nVersion 1.4.0\n© 2026 KaydApp")
                         Text("App casri ah oo kaa caawinaya download-ka APK-yada.",
                             Modifier.background(Color.White, RoundedCornerShape(14.dp)).padding(16.dp), color = Navy)
                         Big("Nabad & Kalsooni", Blue) { back() }
                     }
-                    "upload" -> if (admin) Upload(api) { scope.launch { load() }; screen = "home" }
+                    "upload" -> if (admin) Upload(api) { name ->
+                        scope.launch {
+                            load(); screen = "home"
+                            apps.firstOrNull { it.name == name }?.let { detail(it) }
+                        }
+                    }
                 }
             }
             if (!dark && screen != "upload") NavigationBar {
@@ -422,21 +463,46 @@ private fun png(b: Bitmap): ByteArray = java.io.ByteArrayOutputStream()
     .also { Bitmap.createScaledBitmap(b, 192, 192, true).compress(Bitmap.CompressFormat.PNG, 100, it) }.toByteArray()
 
 @Composable
-fun Upload(api: Api, done: () -> Unit) {
+fun Step(n: Int, title: String, content: @Composable ColumnScope.() -> Unit) {
+    Card(Modifier.fillMaxWidth()) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Text("${"①②③④⑤"[n - 1]}  $title", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+            content()
+        }
+    }
+}
+
+private fun bytes(b: Bitmap, w: Int, h: Int, format: Bitmap.CompressFormat): ByteArray = java.io.ByteArrayOutputStream()
+    .also { Bitmap.createScaledBitmap(b, w, h, true).compress(format, 85, it) }.toByteArray()
+
+private fun decode(ctx: Context, uri: Uri): Bitmap? = runCatching {
+    ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+}.getOrNull()
+
+@Composable
+fun Upload(api: Api, view: (String) -> Unit) {
     val ctx = LocalContext.current
     var picked by remember { mutableStateOf<Uri?>(null) }
+    var apkInfo by remember { mutableStateOf("") }
     var icon by remember { mutableStateOf<Bitmap?>(null) }
+    var shots by remember { mutableStateOf(emptyList<Bitmap>()) }
     var name by remember { mutableStateOf("") }
+    var short by remember { mutableStateOf("") }
+    var platform by remember { mutableStateOf("Android") }
     var desc by remember { mutableStateOf("") }
     var version by remember { mutableStateOf("") }
     var cat by remember { mutableStateOf("Apps") }
     var busy by remember { mutableStateOf(false) }
+    var publishing by remember { mutableStateOf(false) }
+    var published by remember { mutableStateOf(false) }
+    var step by remember { mutableStateOf(0) }
     var progress by remember { mutableStateOf(0f) }
     var msg by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    val picker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+
+    val apkPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
         if (uri != null) {
-            picked = uri; icon = null
+            picked = uri
             scope.launch {
                 busy = true
                 runCatching {
@@ -447,41 +513,101 @@ fun Upload(api: Api, done: () -> Unit) {
                         val info = pm.getPackageArchiveInfo(tmp.path, 0)!!
                         val a = info.applicationInfo!!
                         a.sourceDir = tmp.path; a.publicSourceDir = tmp.path
-                        val result = Triple(a.loadLabel(pm).toString(), info.versionName ?: "", a.loadIcon(pm).toBitmap(192, 192))
+                        val label = a.loadLabel(pm).toString()
+                        val image = a.loadIcon(pm).toBitmap(512, 512)
+                        val mb = "%.1f MB".format(tmp.length() / 1048576.0)
                         tmp.delete()
-                        result
+                        Pair(Triple(label, info.versionName ?: "", mb), image)
                     }
-                }.onSuccess { name = it.first; version = it.second; icon = it.third; msg = "" }
-                    .onFailure { msg = "Icon-ka APK lagama akhrin karo, sawir dooro" }
+                }.onSuccess { (t, image) ->
+                    if (name.isBlank()) name = t.first
+                    version = t.second; apkInfo = t.third; icon = image; msg = ""
+                }.onFailure { apkInfo = ""; msg = "Xogta APK lama akhrin karo, icon dooro" }
                 busy = false
             }
         }
     }
-    val imagePicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
-        if (uri != null) icon = ctx.contentResolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it) }
+    val iconPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetContent()) { uri ->
+        if (uri != null) icon = decode(ctx, uri)
     }
-    Big("Dooro APK", Navy) { if (!busy) picker.launch("application/vnd.android.package-archive") }
-    icon?.let { Image(it.asImageBitmap(), "Icon", Modifier.size(96.dp).clip(RoundedCornerShape(20.dp))) }
-    OutlinedButton({ imagePicker.launch("image/*") }) { Text("Beddel icon-ka (sawir)") }
-    OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("Magaca app-ka") })
-    OutlinedTextField(version, { version = it }, Modifier.fillMaxWidth(), label = { Text("Nooca") })
-    OutlinedTextField(desc, { desc = it }, Modifier.fillMaxWidth(), label = { Text("Sharaxaad") })
-    Cats.chunked(3).forEach { row ->
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            row.forEach { c -> FilterChip(selected = cat == c.name, onClick = { cat = c.name }, label = { Text(c.name) }) }
-        }
-    }
-    if (busy) LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-    if (msg.isNotEmpty()) Text(msg, color = Color.Red)
-    Button({
-        busy = true; msg = ""; progress = 0f
+    val shotPicker = rememberLauncherForActivityResult(ActivityResultContracts.GetMultipleContents()) { uris ->
         scope.launch {
-            runCatching {
-                withContext(Dispatchers.IO) {
-                    api.upload(picked!!, name.trim(), desc.trim(), cat, version.trim(), icon?.let { png(it) }) { progress = it }
-                }
-            }.onSuccess { done() }.onFailure { msg = it.message ?: "Khalad" }
-            busy = false
+            val added = withContext(Dispatchers.IO) { uris.mapNotNull { decode(ctx, it) } }
+            shots = (shots + added).take(6)
         }
-    }, enabled = !busy && picked != null && name.isNotBlank()) { Text("Soo geli") }
+    }
+
+    if (published) {
+        Icon(Icons.Filled.CheckCircle, null, Modifier.size(110.dp), tint = Green)
+        Text("Published!", fontSize = 30.sp, fontWeight = FontWeight.Bold, color = Green)
+        Text("$name si guul leh ayaa loo daabacay.")
+        Big("View App", Navy) { view(name.trim()) }
+        return
+    }
+    if (publishing) {
+        Text("Publishing Progress", fontSize = 20.sp, fontWeight = FontWeight.Bold)
+        LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth().height(12.dp), color = Green)
+        Text("${(progress * 100).toInt()}%", fontWeight = FontWeight.Bold)
+        listOf("Uploading files...", "Processing app...", "Publishing to store...").forEachIndexed { n, t ->
+            Text((if (n < step) "✅ " else if (n == step) "⏳ " else "○ ") + t, Modifier.fillMaxWidth())
+        }
+        return
+    }
+
+    Step(1, "App Information") {
+        OutlinedTextField(name, { name = it }, Modifier.fillMaxWidth(), label = { Text("App Name") })
+        OutlinedTextField(short, { short = it }, Modifier.fillMaxWidth(), label = { Text("Short Name") })
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            listOf("Android", "iOS").forEach { p ->
+                RadioButton(selected = platform == p, onClick = { platform = p })
+                Text("$p app", Modifier.padding(end = 16.dp))
+            }
+        }
+        OutlinedTextField(desc, { desc = it }, Modifier.fillMaxWidth(), label = { Text("Sharaxaad") })
+        OutlinedTextField(version, { version = it }, Modifier.fillMaxWidth(), label = { Text("Nooca (version)") })
+        Cats.chunked(3).forEach { row ->
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                row.forEach { c -> FilterChip(selected = cat == c.name, onClick = { cat = c.name }, label = { Text(c.name) }) }
+            }
+        }
+    }
+    Step(2, "Upload Icon") {
+        icon?.let { Image(it.asImageBitmap(), "Icon", Modifier.size(110.dp).clip(RoundedCornerShape(22.dp))) }
+        OutlinedButton({ iconPicker.launch("image/*") }) { Text(if (icon == null) "Choose Icon" else "Change Icon") }
+    }
+    Step(3, "Upload Screenshots") {
+        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            shots.forEach { b -> Image(b.asImageBitmap(), "Screenshot", Modifier.height(140.dp).clickable { shots = shots - b }) }
+        }
+        if (shots.isNotEmpty()) Text("${shots.size} sawir (riix si aad u saarto)", fontSize = 13.sp)
+        OutlinedButton({ shotPicker.launch("image/*") }) { Text("+ Add More") }
+    }
+    Step(4, "Upload APK") {
+        Button({ if (!busy) apkPicker.launch("application/vnd.android.package-archive") }) { Text("Choose File") }
+        if (busy) Text("Waa la akhrinayaa...")
+        else if (picked != null) Text("✅ APK waa la doortay $apkInfo", color = Green)
+    }
+    if (msg.isNotEmpty()) Text(msg, color = Color.Red)
+    Step(5, "Publish App") {
+        Big("🚀  Publish App", Green) {
+            val uri = picked
+            if (busy || uri == null || name.isBlank()) msg = "Geli App Name, dooro APK"
+            else {
+                publishing = true; msg = ""; progress = 0f; step = 0
+                scope.launch {
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            val meta = JSONObject().put("name", name.trim()).put("short_name", short.trim())
+                                .put("platform", platform).put("description", desc.trim())
+                                .put("version", version.trim()).put("category", cat)
+                            api.publish(uri, meta, icon?.let { bytes(it, 512, 512, Bitmap.CompressFormat.PNG) },
+                                shots.map { bytes(it, 540, 540 * it.height / it.width, Bitmap.CompressFormat.JPEG) },
+                                { step = it }) { progress = it }
+                        }
+                    }.onSuccess { published = true }.onFailure { msg = it.message ?: "Khalad" }
+                    publishing = false
+                }
+            }
+        }
+    }
 }
