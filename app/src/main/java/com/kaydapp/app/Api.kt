@@ -15,7 +15,7 @@ const val ADMIN = "appkayd98@gmail.com"
 private const val BASE = "https://frovvlrxwiohtvfbahzx.supabase.co"
 private const val KEY = "sb_publishable_XOBu62ceMEUwEdWTfogI6g_i_geFsQD"
 
-data class AppItem(val name: String, val description: String, val path: String, val size: Long)
+data class AppItem(val name: String, val description: String, val path: String, val size: Long, val category: String)
 
 class Api(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -83,7 +83,7 @@ class Api(private val ctx: Context) {
         val a = JSONArray(open("/rest/v1/apps?select=*&order=created_at.desc", "GET").result())
         return List(a.length()) {
             val o = a.getJSONObject(it)
-            AppItem(o.getString("name"), o.getString("description"), o.getString("file_path"), o.getLong("size_bytes"))
+            AppItem(o.getString("name"), o.getString("description"), o.getString("file_path"), o.getLong("size_bytes"), o.getString("category"))
         }
     }
 
@@ -114,7 +114,7 @@ class Api(private val ctx: Context) {
         return file
     }
 
-    fun upload(uri: Uri, name: String, desc: String, progress: (Float) -> Unit) {
+    fun upload(uri: Uri, name: String, desc: String, category: String, progress: (Float) -> Unit) {
         restore()
         val size = ctx.contentResolver.openAssetFileDescriptor(uri, "r")!!.use { it.length }
         if (size <= 0) error("Faylka lama akhrin karo")
@@ -126,7 +126,7 @@ class Api(private val ctx: Context) {
             ctx.contentResolver.openInputStream(uri)!!.use { i -> outputStream.use { copy(i, it, size, progress) } }
             result()
         }
-        send("/rest/v1/apps", JSONObject().put("name", name).put("description", desc)
+        send("/rest/v1/apps", JSONObject().put("name", name).put("description", desc).put("category", category)
             .put("file_path", path).put("size_bytes", size))
     }
 }
