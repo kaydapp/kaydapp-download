@@ -1,0 +1,132 @@
+package com.kaydapp.app
+
+import android.content.Context
+import android.net.Uri
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
+import java.net.HttpURLConnection
+import java.net.URL
+import java.util.UUID
+
+const val ADMIN = "appkayd98@gmail.com"
+private const val BASE = "https://frovvlrxwiohtvfbahzx.supabase.co"
+private const val KEY = "sb_publishable_XOBu62ceMEUwEdWTfogI6g_i_geFsQD"
+
+data class AppItem(val name: String, val description: String, val path: String, val size: Long)
+
+class Api(private val ctx: Context) {
+    private val prefs = ctx.getSharedPreferences("session", Context.MODE_PRIVATE)
+    private var token = ""
+    var email = prefs.getString("email", "") ?: ""
+        private set
+
+    private fun open(path: String, method: String) =
+        (URL(BASE + path).openConnection() as HttpURLConnection).apply {
+            requestMethod = method
+            connectTimeout = 20000
+            readTimeout = 60000
+            setRequestProperty("apikey", KEY)
+            if (token.isNotEmpty()) setRequestProperty("Authorization", "Bearer $token")
+        }
+
+    private fun HttpURLConnection.result(): String {
+        val ok = responseCode in 200..299
+        val text = (if (ok) inputStream else errorStream)?.bufferedReader()?.readText() ?: ""
+        if (!ok) {
+            val j = runCatching { JSONObject(text) }.getOrNull()
+            error(j?.optString("msg")?.ifEmpty { j.optString("message") }?.ifEmpty { null } ?: "Khalad $responseCode")
+        }
+        return text
+    }
+
+    private fun send(path: String, body: JSONObject): String = open(path, "POST").run {
+        doOutput = true
+        setRequestProperty("Content-Type", "application/json")
+        outputStream.use { it.write(body.toString().toByteArray()) }
+        result()
+    }
+
+    private fun save(j: JSONObject) {
+        token = j.getString("access_token")
+        email = j.getJSONObject("user").getString("email")
+        prefs.edit().putString("refresh", j.getString("refresh_token")).putString("email", email).apply()
+    }
+
+    fun login(mail: String, pass: String) {
+        token = ""
+        save(JSONObject(send("/auth/v1/token?grant_type=password", JSONObject().put("email", mail).put("password", pass))))
+    }
+
+    /** true = wuu soo galay; false = email-ka ha xaqiijiyo */
+    fun signUp(mail: String, pass: String): Boolean {
+        token = ""
+        val j = JSONObject(send("/auth/v1/signup", JSONObject().put("email", mail).put("password", pass)))
+        if (!j.has("access_token")) return false
+        save(j)
+        return true
+    }
+
+    fun restore(): Boolean {
+        val r = prefs.getString("refresh", null) ?: return false
+        token = ""
+        save(JSONObject(send("/auth/v1/token?grant_type=refresh_token", JSONObject().put("refresh_token", r))))
+        return true
+    }
+
+    fun logout() { token = ""; email = ""; prefs.edit().clear().apply() }
+
+    fun list(): List<AppItem> {
+        restore()
+        val a = JSONArray(open("/rest/v1/apps?select=*&order=created_at.desc", "GET").result())
+        return List(a.length()) {
+            val o = a.getJSONObject(it)
+            AppItem(o.getString("name"), o.getString("description"), o.getString("file_path"), o.getLong("size_bytes"))
+        }
+    }
+
+    private fun copy(i: InputStream, o: OutputStream, total: Long, progress: (Float) -> Unit) {
+        val buf = ByteArray(65536)
+        var done = 0L
+        var last = -1L
+        while (true) {
+            val n = i.read(buf)
+            if (n < 0) break
+            o.write(buf, 0, n)
+            done += n
+            if (total > 0 && done * 100 / total != last) {
+                last = done * 100 / total
+                progress(done.toFloat() / total)
+            }
+        }
+    }
+
+    fun download(app: AppItem, progress: (Float) -> Unit): File {
+        val file = File(ctx.cacheDir, app.path)
+        val part = File(ctx.cacheDir, app.path + ".part")
+        val c = URL("$BASE/storage/v1/object/public/apks/${app.path}").openConnection() as HttpURLConnection
+        if (c.responseCode != 200) error("Soo dejintu way fashilantay (${c.responseCode})")
+        c.inputStream.use { i -> part.outputStream().use { copy(i, it, app.size, progress) } }
+        if (app.size > 0 && part.length() != app.size) error("Faylku ma dhammaystirna")
+        part.renameTo(file)
+        return file
+    }
+
+    fun upload(uri: Uri, name: String, desc: String, progress: (Float) -> Unit) {
+        restore()
+        val size = ctx.contentResolver.openAssetFileDescriptor(uri, "r")!!.use { it.length }
+        if (size <= 0) error("Faylka lama akhrin karo")
+        val path = "${UUID.randomUUID()}.apk"
+        open("/storage/v1/object/apks/$path", "POST").run {
+            doOutput = true
+            setRequestProperty("Content-Type", "application/vnd.android.package-archive")
+            setFixedLengthStreamingMode(size)
+            ctx.contentResolver.openInputStream(uri)!!.use { i -> outputStream.use { copy(i, it, size, progress) } }
+            result()
+        }
+        send("/rest/v1/apps", JSONObject().put("name", name).put("description", desc)
+            .put("file_path", path).put("size_bytes", size))
+    }
+}
