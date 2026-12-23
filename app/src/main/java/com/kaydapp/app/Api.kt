@@ -15,7 +15,11 @@ const val ADMIN = "appkayd98@gmail.com"
 private const val BASE = "https://frovvlrxwiohtvfbahzx.supabase.co"
 private const val KEY = "sb_publishable_XOBu62ceMEUwEdWTfogI6g_i_geFsQD"
 
-data class AppItem(val name: String, val description: String, val path: String, val size: Long, val category: String)
+data class AppItem(val name: String, val description: String, val path: String, val size: Long, val category: String, val icon: String, val version: String) {
+    val iconUrl get() = publicUrl(icon)
+    val url get() = publicUrl(path)
+}
+fun publicUrl(p: String) = "$BASE/storage/v1/object/public/apks/$p"
 
 class Api(private val ctx: Context) {
     private val prefs = ctx.getSharedPreferences("session", Context.MODE_PRIVATE)
@@ -83,13 +87,13 @@ class Api(private val ctx: Context) {
         val a = JSONArray(open("/rest/v1/apps?select=*&order=created_at.desc", "GET").result())
         return List(a.length()) {
             val o = a.getJSONObject(it)
-            AppItem(o.getString("name"), o.getString("description"), o.getString("file_path"), o.getLong("size_bytes"), o.getString("category"))
+            AppItem(o.getString("name"), o.getString("description"), o.getString("file_path"), o.getLong("size_bytes"), o.getString("category"), o.optString("icon_path"), o.optString("version"))
         }
     }
 
-    private fun copy(i: InputStream, o: OutputStream, total: Long, progress: (Float) -> Unit) {
+    private fun copy(i: InputStream, o: OutputStream, total: Long, progress: (Float) -> Unit, start: Long = 0L) {
         val buf = ByteArray(65536)
-        var done = 0L
+        var done = start
         var last = -1L
         while (true) {
             val n = i.read(buf)
@@ -106,19 +110,30 @@ class Api(private val ctx: Context) {
     fun download(app: AppItem, progress: (Float) -> Unit): File {
         val file = File(ctx.cacheDir, app.path)
         val part = File(ctx.cacheDir, app.path + ".part")
-        val c = URL("$BASE/storage/v1/object/public/apks/${app.path}").openConnection() as HttpURLConnection
-        if (c.responseCode != 200) error("Soo dejintu way fashilantay (${c.responseCode})")
-        c.inputStream.use { i -> part.outputStream().use { copy(i, it, app.size, progress) } }
+        val c = URL(app.url).openConnection() as HttpURLConnection
+        val have = part.length()
+        if (have > 0 && have < app.size) c.setRequestProperty("Range", "bytes=$have-")
+        val resume = c.responseCode == 206
+        if (c.responseCode != 200 && !resume) error("Soo dejintu way fashilantay (${c.responseCode})")
+        c.inputStream.use { i -> java.io.FileOutputStream(part, resume).use { copy(i, it, app.size, progress, if (resume) have else 0L) } }
         if (app.size > 0 && part.length() != app.size) error("Faylku ma dhammaystirna")
         part.renameTo(file)
         return file
     }
 
-    fun upload(uri: Uri, name: String, desc: String, category: String, progress: (Float) -> Unit) {
+    fun upload(uri: Uri, name: String, desc: String, category: String, version: String, icon: ByteArray?, progress: (Float) -> Unit) {
         restore()
         val size = ctx.contentResolver.openAssetFileDescriptor(uri, "r")!!.use { it.length }
         if (size <= 0) error("Faylka lama akhrin karo")
-        val path = "${UUID.randomUUID()}.apk"
+        val id = UUID.randomUUID().toString()
+        val path = "$id.apk"
+        val iconPath = if (icon == null) "" else "$id.png"
+        if (icon != null) open("/storage/v1/object/apks/$iconPath", "POST").run {
+            doOutput = true
+            setRequestProperty("Content-Type", "image/png")
+            outputStream.use { it.write(icon) }
+            result()
+        }
         open("/storage/v1/object/apks/$path", "POST").run {
             doOutput = true
             setRequestProperty("Content-Type", "application/vnd.android.package-archive")
@@ -126,7 +141,7 @@ class Api(private val ctx: Context) {
             ctx.contentResolver.openInputStream(uri)!!.use { i -> outputStream.use { copy(i, it, size, progress) } }
             result()
         }
-        send("/rest/v1/apps", JSONObject().put("name", name).put("description", desc).put("category", category)
+        send("/rest/v1/apps", JSONObject().put("name", name).put("description", desc).put("category", category).put("version", version).put("icon_path", iconPath)
             .put("file_path", path).put("size_bytes", size))
     }
 }
